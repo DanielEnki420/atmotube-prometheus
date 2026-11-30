@@ -45,6 +45,7 @@ Configuration: ATMOTUBE_* environment variables, see atmotube.env.example.
 import asyncio
 import faulthandler
 import logging
+import math
 import os
 import shlex
 import signal
@@ -54,7 +55,7 @@ import sys
 import tempfile
 import time
 
-__version__ = "0.1.5"
+__version__ = "0.1.6"
 
 logging.basicConfig(
     level=logging.INFO,
@@ -64,17 +65,51 @@ logging.basicConfig(
 log = logging.getLogger("atmotube")
 
 
-def _number(name, default):
+# Upper bound for every duration: 30 days. Anything bigger is a typo, and a huge
+# number would only fail later (faulthandler and asyncio refuse it).
+MAX_SECONDS = 30 * 86400
+
+
+def _number(name, default, minimum=0, maximum=None):
     """A number from the environment. A typo in the env file must not send the
-    service into a restart loop - it falls back to the default, loudly."""
+    service into a restart loop - it falls back to the default, loudly.
+    float() also accepts "nan", "inf" and negative numbers; none of them is a
+    usable setting (0.1.6): NaN makes every threshold comparison false, so an
+    alert could never fire, and inf crashed faulthandler. Out of range
+    (minimum..maximum, inclusive) is treated like a typo."""
     raw = os.environ.get(name, "").strip()
     if not raw:
         return default
     try:
-        return float(raw)
+        value = float(raw)
     except ValueError:
         log.warning("%s=%r is not a number - using %s", name, raw, default)
         return default
+    if not math.isfinite(value) or value < minimum or (maximum is not None and value > maximum):
+        log.warning("%s=%r is outside %s..%s - using %s", name, raw, minimum,
+                    "" if maximum is None else maximum, default)
+        return default
+    return value
+
+
+def _thresholds(high_name, ok_name, high_default, ok_default, maximum, downward=False):
+    """An alert's two thresholds. They must not contradict each other: alert
+    from HIGH, clear below OK only works if OK lies on the good side of HIGH
+    (battery: LOW below OK). A contradiction falls back to both defaults - one
+    of them alone could just as well be the wrong one."""
+    high = _number(high_name, high_default, maximum=maximum)
+    ok = _number(ok_name, ok_default, maximum=maximum)
+    if (ok < high) if downward else (ok > high):
+        log.warning("%s=%s and %s=%s contradict each other (%s) - using %s/%s",
+                    high_name, _plain(high), ok_name, _plain(ok),
+                    "LOW must not be above OK" if downward else "OK must not be above HIGH",
+                    high_default, ok_default)
+        return high_default, ok_default
+    return high, ok
+
+
+def _plain(x):
+    return f"{x:g}"
 
 
 # ── Paths (overridable, so the tests run without hardware) ──────────────────
@@ -100,8 +135,8 @@ QUIET_HOURS = os.environ.get("ATMOTUBE_QUIET_HOURS", "22-7").strip()
 # "never": listen only (then VOC & co. may be missing on merged packets).
 GATT_MODE = os.environ.get("ATMOTUBE_GATT", "auto").strip().lower()
 
-LISTEN = _number("ATMOTUBE_LISTEN_SECONDS", 20)    # seconds of listening per round ...
-PAUSE = _number("ATMOTUBE_PAUSE_SECONDS", 10)      # ... then a pause: one round = 30 s
+LISTEN = _number("ATMOTUBE_LISTEN_SECONDS", 20, 1, 3600)   # seconds of listening per round ...
+PAUSE = _number("ATMOTUBE_PAUSE_SECONDS", 10, 0, 3600)     # ... then a pause: one round = 30 s
 # Hang guards (0.1.5). A BlueZ/D-Bus call that never returns used to freeze the
 # exporter for good: no more rounds, a stale heartbeat, and SIGTERM did nothing
 # (it only sets a flag the frozen loop never reads). Now:
@@ -109,28 +144,38 @@ PAUSE = _number("ATMOTUBE_PAUSE_SECONDS", 10)      # ... then a pause: one round
 #    to being cancelled within HANG_GRACE ends the process - systemd restarts it;
 #  - HARD_DEADLINE is the last resort: if a whole round does not finish, the
 #    process dumps every thread's stack to the log and exits. 0 = off.
-LISTEN_GRACE = _number("ATMOTUBE_LISTEN_GRACE_SECONDS", 45)   # scan start/stop on top of LISTEN
-HANG_GRACE = _number("ATMOTUBE_HANG_GRACE_SECONDS", 20)       # a cancelled call may take this long
-HARD_DEADLINE = _number("ATMOTUBE_HARD_DEADLINE_SECONDS", 300)
+LISTEN_GRACE = _number("ATMOTUBE_LISTEN_GRACE_SECONDS", 45, 1, 3600)   # scan start/stop on top of LISTEN
+HANG_GRACE = _number("ATMOTUBE_HANG_GRACE_SECONDS", 20, 1, 3600)       # a cancelled call may take this long
+HARD_DEADLINE = _number("ATMOTUBE_HARD_DEADLINE_SECONDS", 300, 0, MAX_SECONDS)
+GATT_BOUND = 45     # s, time limit of one GATT read (connect, read, disconnect)
+# An aborted scan can leave its discovery open inside BlueZ (seen 30.11.2026:
+# "TimeoutError: Bluetooth scan timed out", then 5.5 hours of
+# "org.bluez.Error.InProgress"). BlueZ allows one discovery per D-Bus client,
+# and only the end of the process closes the old one. After this many
+# InProgress answers in a row the exporter exits; systemd restarts it. 0 = off.
+INPROGRESS_EXIT_AFTER = _number("ATMOTUBE_INPROGRESS_EXIT_AFTER", 3, 0, 1000)
 # The scanner is restarted after every round. That costs nothing and avoids
 # the known BlueZ case of a long discovery silently going to sleep.
-MAX_AGE_BASE = _number("ATMOTUBE_MAX_AGE", 600)    # s, after that a value counts as unknown
+MAX_AGE_BASE = _number("ATMOTUBE_MAX_AGE", 600, 1, MAX_SECONDS)    # s, after that a value counts as unknown
 # Depending on the app setting the PM sensor only measures every few minutes
 # and reports "off" (0xFFFF) in between - so a PM value may be older.
-MAX_AGE_PM = _number("ATMOTUBE_MAX_AGE_PM", 1800)
-GATT_AFTER = _number("ATMOTUBE_GATT_AFTER", 120)        # s without a packet type from advertisements
-GATT_INTERVAL = _number("ATMOTUBE_GATT_INTERVAL", 120)  # connect at most this often
+# The rule AtmotubeNoPMReadings reads this value (atmotube_max_age_seconds), so
+# a longer PM measuring cycle set here needs no second edit in Prometheus.
+MAX_AGE_PM = _number("ATMOTUBE_MAX_AGE_PM", 1800, 1, MAX_SECONDS)
+GATT_AFTER = _number("ATMOTUBE_GATT_AFTER", 120, 0, MAX_SECONDS)        # s without a packet type from advertisements
+GATT_INTERVAL = _number("ATMOTUBE_GATT_INTERVAL", 120, 0, MAX_SECONDS)  # connect at most this often
 
 # Alert thresholds. Two per value: alert from HIGH, clear only below OK.
 # PM2.5: the WHO guideline is 15 µg/m³ as a 24-hour mean. 25 for ten minutes
 # is no longer a cooking spike.
-PM25_HIGH, PM25_OK = _number("ATMOTUBE_PM25_HIGH", 25), _number("ATMOTUBE_PM25_OK", 15)
+PM25_HIGH, PM25_OK = _thresholds("ATMOTUBE_PM25_HIGH", "ATMOTUBE_PM25_OK", 25, 15, 1000)
 # VOC in ppb. Atmotube scores 0.5 ppm at 70 of 100 points, 1 ppm at 61 -
 # from there on, ventilating makes sense.
-VOC_HIGH, VOC_OK = _number("ATMOTUBE_VOC_HIGH", 1000), _number("ATMOTUBE_VOC_OK", 500)
+VOC_HIGH, VOC_OK = _thresholds("ATMOTUBE_VOC_HIGH", "ATMOTUBE_VOC_OK", 1000, 500, 60000)
 # Above roughly 65 % relative humidity the risk of mould rises indoors.
-HUMIDITY_HIGH, HUMIDITY_OK = _number("ATMOTUBE_HUMIDITY_HIGH", 65), _number("ATMOTUBE_HUMIDITY_OK", 60)
-BATTERY_LOW, BATTERY_OK = _number("ATMOTUBE_BATTERY_LOW", 15), _number("ATMOTUBE_BATTERY_OK", 30)
+HUMIDITY_HIGH, HUMIDITY_OK = _thresholds("ATMOTUBE_HUMIDITY_HIGH", "ATMOTUBE_HUMIDITY_OK", 65, 60, 100)
+BATTERY_LOW, BATTERY_OK = _thresholds("ATMOTUBE_BATTERY_LOW", "ATMOTUBE_BATTERY_OK", 15, 30, 100,
+                                      downward=True)
 RETRY_AFTER = 600   # s until the next attempt when a notification fails
 
 # ── Protocol ────────────────────────────────────────────────────────────────
@@ -159,6 +204,9 @@ BASE_FIELDS = ("voc_ppb", "temperature", "humidity", "pressure_hpa", "status", "
 #   no_data           connected, but nothing readable and plausible came back
 #   other             anything else; the log line has the details
 GATT_ERROR_REASONS = ("timeout", "disconnected", "device_not_found", "bluez", "no_data", "other")
+# Why a Bluetooth scan failed (atmotube_scan_failures_total). in_progress is
+# BlueZ's "org.bluez.Error.InProgress": a discovery of this process is still open.
+SCAN_FAILURE_REASONS = ("timeout", "in_progress", "other")
 # Other Atmotubes are remembered only to log each one once. Anyone in radio
 # range can make up addresses with the name ATMOTUBE - without a cap that set
 # and the log would grow for as long as they keep at it.
@@ -337,6 +385,9 @@ class State:
         # per result, plus the running total for averages.
         self.gatt_seconds = {}
         self.gatt_seconds_total = {"ok": 0.0, "error": 0.0}
+        self.scan_failures = {reason: 0 for reason in SCAN_FAILURE_REASONS}
+        self.in_progress_streak = 0   # InProgress answers in a row, see INPROGRESS_EXIT_AFTER
+        self.voc_gatt_warned = False
 
     def set(self, field, value, now, source):
         if value is not None:
@@ -354,6 +405,10 @@ class State:
     def fresh_from_advertisement(self, field, now):
         e = self.values.get(field)
         return bool(e) and e[2] == "advertisement" and now - e[1] <= GATT_AFTER
+
+    def measured(self, field, now):
+        """When the value that value() returns was measured - or None."""
+        return self.values[field][1] if self.value(field, now) is not None else None
 
     def time_of(self, fields):
         times = [self.values[f][1] for f in fields if f in self.values]
@@ -455,6 +510,22 @@ def gatt_error_reason(e):
     return "other"
 
 
+def is_in_progress(e):
+    """BlueZ's org.bluez.Error.InProgress, as bleak raises it: BleakDBusError,
+    dbus_error "org.bluez.Error.InProgress", str() "[org.bluez.Error.InProgress]
+    Operation already in progress". Recognised by name like gatt_error_reason."""
+    names = {c.__name__ for c in type(e).__mro__}
+    if "BleakDBusError" not in names:
+        return False
+    return "org.bluez.Error.InProgress" in (str(getattr(e, "dbus_error", "") or "") + " " + str(e))
+
+
+def scan_failure_reason(e):
+    if isinstance(e, (asyncio.TimeoutError, TimeoutError)):
+        return "timeout"
+    return "in_progress" if is_in_progress(e) else "other"
+
+
 def apply_gatt(s, raw, now):
     """Merge GATT answers. Advertisements win, GATT fills gaps. Returns whether
     at least one value was read."""
@@ -480,7 +551,22 @@ class Alert:
     Two thresholds, so a value hovering around 25 doesn't send "high" and
     "back to normal" every few minutes. The minimum duration filters short
     spikes (searing, blowing out a candle). An unknown value does NOT clear
-    an alert: without a reading nobody knows whether the air got better."""
+    an alert: without a reading nobody knows whether the air got better.
+
+    Three things are kept apart (0.1.6):
+      exceeded  the latest known value is at or beyond HIGH, right now
+      state     the alarm: HIGH held for the minimum duration, until OK held
+                for its duration. Switches whether or not a message gets out,
+                and during quiet hours as well. Exported as atmotube_alert_active.
+      active    the state last ANNOUNCED (the old name, kept for code that
+                reads it). state != active means a message is due - only the
+                latest state is sent, nothing is queued: an alarm that came and
+                went during the night produces no message at all.
+    The durations are measured between MEASUREMENTS, not between rounds: one
+    single reading that then stays the latest for its maximum age (30 min for
+    PM) used to count as a bad value the whole time and fired after 10
+    minutes. After a restart nothing counts as announced: a still bad value
+    is announced again."""
 
     def __init__(self, kind, high, ok, duration, duration_ok, text_high, text_ok, downward=False):
         self.kind, self.high, self.ok = kind, high, ok
@@ -488,8 +574,15 @@ class Alert:
         self.text_high, self.text_ok = text_high, text_ok
         self.downward = downward      # battery: bad means LOW
         self.active = False
+        self.state = False
+        self.exceeded = None          # None = no known value
         self.bad_since = self.ok_since = None
         self.next_attempt = 0.0
+        self.sent = {"ok": 0, "error": 0}
+
+    @property
+    def pending(self):
+        return self.state != self.active
 
     def _bad(self, v):
         return v <= self.high if self.downward else v >= self.high
@@ -497,30 +590,33 @@ class Alert:
     def _good(self, v):
         return v > self.ok if self.downward else v < self.ok
 
-    def check(self, value, now, quiet):
-        """-> (new_state, title, text) when a notification is due now."""
+    def check(self, value, now, quiet, measured=None):
+        """Update the state. -> (state, title, text) when a notification is due
+        now. measured: when the value was measured (default: now)."""
+        t = now if measured is None else measured
         if value is None:
             self.bad_since = self.ok_since = None
+            self.exceeded = None
             return None
-        if self._bad(value):
+        self.exceeded = self._bad(value)
+        if self.exceeded:
             self.ok_since = None
             if self.bad_since is None:
-                self.bad_since = now
+                self.bad_since = t
         elif self._good(value):
             self.bad_since = None
             if self.ok_since is None:
-                self.ok_since = now
+                self.ok_since = t
         else:
             self.bad_since = self.ok_since = None
-        target = self.active
-        if self.bad_since is not None and now - self.bad_since >= self.duration:
-            target = True
-        elif self.ok_since is not None and now - self.ok_since >= self.duration_ok:
-            target = False
-        if target == self.active or quiet or now < self.next_attempt:
+        if self.bad_since is not None and t - self.bad_since >= self.duration:
+            self.state = True
+        elif self.ok_since is not None and t - self.ok_since >= self.duration_ok:
+            self.state = False
+        if self.state == self.active or quiet or now < self.next_attempt:
             return None
-        title, text = (self.text_high if target else self.text_ok)(value)
-        return target, title, text
+        title, text = (self.text_high if self.state else self.text_ok)(value)
+        return self.state, title, text
 
 
 # Alert texts. {r} = "Room: " prefix (ATMOTUBE_ROOM), {v} = value, {limit} = threshold.
@@ -593,9 +689,18 @@ def in_quiet_hours(span, hour):
         start, end = (int(x) for x in span.split("-"))
     except ValueError:
         return False
-    if start == end:
+    # Hours outside 0..24 are a typo, not a span (0.1.6: "25-3" was quiet at 2 am).
+    if start == end or not (0 <= start <= 24 and 0 <= end <= 24):
         return False
     return start <= hour < end if start < end else (hour >= start or hour < end)
+
+
+def quiet_hours_valid(span):
+    try:
+        start, end = (int(x) for x in span.split("-"))
+    except ValueError:
+        return False
+    return start != end and 0 <= start <= 24 and 0 <= end <= 24
 
 
 def alert_values(s, now):
@@ -612,12 +717,24 @@ def alert_values(s, now):
     }
 
 
+def alert_times(s, now):
+    """When the values alert_values() returns were measured."""
+    status = s.value("status", now)
+    charging = status is not None and status_bits(status)["charging"]
+    return {
+        "pm25": s.measured("pm25", now),
+        "voc": s.measured("voc_ppb", now),
+        "humidity": s.measured("humidity", now),
+        "battery": s.measured("status" if charging else "battery", now),
+    }
+
+
 def notify(title, text):
     """Run ATMOTUBE_NOTIFY_CMD with title and text as separate arguments. No
     shell: the texts contain readings, and the device name that ended up in a
     log line comes from the radio - nothing from outside gets interpreted."""
     if not NOTIFY_CMD:
-        return True
+        return None             # nothing to send: no failure, and no delivery to count
     try:
         argv = shlex.split(NOTIFY_CMD) + [title, text]
         r = subprocess.run(argv, timeout=30, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -631,16 +748,22 @@ def process_alerts(s, alerts, now, hour=None, send=None):
     hour = time.localtime(now).tm_hour if hour is None else hour
     quiet = in_quiet_hours(QUIET_HOURS, hour)
     send = send or notify
-    values = alert_values(s, now)
+    values, times = alert_values(s, now), alert_times(s, now)
     for a in alerts:
-        due = a.check(values[a.kind], now, quiet)
+        due = a.check(values[a.kind], now, quiet, times.get(a.kind))
         if not due:
             continue
         target, title, text = due
-        if send(title, text):
+        result = send(title, text)
+        if result is None or result:
             a.active = target
+            a.next_attempt = 0.0
+            if result is not None:
+                a.sent["ok"] += 1
             log.info("%s: %s", title, text)
         else:
+            # Only the delivery failed: a.state stays what the air says.
+            a.sent["error"] += 1
             a.next_attempt = now + RETRY_AFTER
             log.warning("Alert '%s' not delivered - retrying in %d min", title, RETRY_AFTER // 60)
 
@@ -668,21 +791,30 @@ class _Prom:
         self.lines.append(f"{name}{lab} {_num(value)}")
 
 
-def metrics_text(s, now, alerts=()):
+def metrics_text(s, now, alerts=(), wall_offset=0.0):
+    """wall_offset: Unix time minus the clock that now and all times in s come
+    from. The exporter measures intervals on the monotonic clock (0.1.6) - a
+    clock set back by NTP used to block GATT reads and stretch alert durations -
+    and converts to Unix time only here, for the timestamps it exports."""
     m = _Prom()
+    wall = lambda t: int(t + wall_offset)  # noqa: E731
     # Heartbeat: if it stops, the exporter isn't running (rule AtmotubeExporterStalled).
-    m("atmotube_last_run_timestamp_seconds", int(now), "Last round of the exporter (Unix time)")
+    m("atmotube_last_run_timestamp_seconds", wall(now), "Last round of the exporter (Unix time)")
+    m("atmotube_start_time_seconds", wall(s.start), "Start of the exporter (Unix time)")
+    for kind, age in (("base", MAX_AGE_BASE), ("pm", MAX_AGE_PM)):
+        m("atmotube_max_age_seconds", age, "Maximum age of a reading before it is left out "
+          "(ATMOTUBE_MAX_AGE, ATMOTUBE_MAX_AGE_PM)", kind=kind)
     m("atmotube_bluetooth_up", s.bluetooth_up, "1 while the Bluetooth scanner is running")
     seen = s.heard is not None and now - s.heard <= MAX_AGE_BASE
     m("atmotube_device_seen", seen, "1 if the Atmotube was heard within ATMOTUBE_MAX_AGE")
     # Counted from the start of the exporter, so AtmotubeNoReadings also fires
     # when NOTHING has arrived since the start.
     base = s.time_of(("voc_ppb", "temperature", "humidity"))
-    m("atmotube_last_reading_timestamp_seconds", int(max(base or 0, s.start)),
+    m("atmotube_last_reading_timestamp_seconds", wall(max(base or s.start, s.start)),
       "Last base reading (VOC/temperature/humidity), at least the exporter start (Unix time)")
     pm_time = s.time_of(PM_FIELDS)
-    if pm_time:
-        m("atmotube_last_pm_reading_timestamp_seconds", int(pm_time), "Last PM reading (Unix time)")
+    if pm_time is not None:
+        m("atmotube_last_pm_reading_timestamp_seconds", wall(pm_time), "Last PM reading (Unix time)")
 
     v = lambda field: s.value(field, now)  # noqa: E731
     if v("temperature") is not None:
@@ -693,6 +825,8 @@ def metrics_text(s, now, alerts=()):
         m("atmotube_pressure_hpa", v("pressure_hpa"), "Air pressure")
     if v("voc_ppb") is not None:
         m("atmotube_voc_ppb", v("voc_ppb"), "Volatile organic compounds (TVOC)")
+        m("atmotube_voc_gatt_unvalidated", s.values["voc_ppb"][2] == "gatt",
+          "1 while the VOC value comes from GATT - the one format not yet validated by a capture")
     if v("battery") is not None:
         m("atmotube_battery_percent", v("battery"), "Battery level")
     if v("status") is not None:
@@ -704,7 +838,10 @@ def metrics_text(s, now, alerts=()):
     for field, size in (("pm1", "PM1"), ("pm25", "PM2.5"), ("pm10", "PM10")):
         if v(field) is not None:
             m("atmotube_pm_ugm3", v(field), "Particulate matter (mass concentration)", size=size)
-    score = air_quality(v("voc_ppb"), v("pm1"), v("pm25"), v("pm10"))
+    # While the VOC sensor warms up its readings are unreliable - and so would
+    # be a score made from them (0.1.6). Status unknown counts as not ready.
+    voc_ready = v("status") is not None and status_bits(v("status"))["voc_ready"]
+    score = air_quality(v("voc_ppb") if voc_ready else None, v("pm1"), v("pm25"), v("pm10"))
     if score is not None:
         m("atmotube_air_quality_score", score,
           "Air quality 0-100 as in the Atmotube app (worst sub-score of VOC and PM)")
@@ -732,8 +869,30 @@ def metrics_text(s, now, alerts=()):
         m("atmotube_gatt_read_seconds_total", round(sec, 3),
           "Time spent in GATT reads since start; divided by atmotube_gatt_reads_total "
           "it gives the average", "counter", result=result)
+    for reason, n in s.scan_failures.items():
+        m("atmotube_scan_failures_total", n, "Failed Bluetooth scans since start, by reason ("
+          + ", ".join(SCAN_FAILURE_REASONS) + ")", "counter", reason=reason)
+    # Threshold, alarm and delivery are three different things (see Alert).
     for a in alerts:
-        m("atmotube_alert_active", a.active, "1 while an alert is active", kind=a.kind)
+        if a.exceeded is not None:
+            m("atmotube_threshold_exceeded", a.exceeded,
+              "1 while the latest reading is at or beyond the alert threshold (no minimum duration)",
+              kind=a.kind)
+    for a in alerts:
+        m("atmotube_alert_active", a.state, "1 while an alert is active - independent of whether "
+          "the notification got out", kind=a.kind)
+    for a in alerts:
+        m("atmotube_alert_announced", a.active, "State last announced by ATMOTUBE_NOTIFY_CMD "
+          "(or logged, without one)", kind=a.kind)
+    for a in alerts:
+        m("atmotube_alert_notification_pending", a.pending,
+          "1 while a change of the alert state has not been announced yet (quiet hours, retry)",
+          kind=a.kind)
+    for a in alerts:
+        for result in ("ok", "error"):
+            m("atmotube_notifications_total", a.sent[result], "Attempts to run ATMOTUBE_NOTIFY_CMD "
+              "since start, by result (a failure is retried every 10 minutes)", "counter",
+              kind=a.kind, result=result)
     # The thresholds as well, so dashboards can colour by them instead of
     # keeping a copy that silently drifts when you change the env file. A
     # separate loop: the samples of one metric must be contiguous.
@@ -830,9 +989,17 @@ async def _bounded(coro, seconds, what):
         raise
 
 
+def round_seconds():
+    """The longest a healthy round may take before a guard ends it anyway:
+    pause, scan with its grace, the minute's wait after a failed scan, a GATT
+    read with its grace. The hard deadline must not be shorter."""
+    return (PAUSE + LISTEN + LISTEN_GRACE + HANG_GRACE + max(60 - PAUSE, 0)
+            + GATT_BOUND + HANG_GRACE)
+
+
 def _arm_deadline():
     if HARD_DEADLINE > 0:
-        faulthandler.dump_traceback_later(HARD_DEADLINE, exit=True)
+        faulthandler.dump_traceback_later(max(HARD_DEADLINE, round_seconds()), exit=True)
 
 
 async def _wait(stop, seconds):
@@ -855,7 +1022,7 @@ async def listen(s, seconds, stop, scanner_cls=None):
     def seen(device, adv):
         try:
             on_advertisement(s, device.address, adv.local_name or device.name, adv.service_uuids,
-                             adv.manufacturer_data, adv.rssi, time.time(), device)
+                             adv.manufacturer_data, adv.rssi, time.monotonic(), device)
         except Exception as e:  # one broken packet must not stop the scanner
             log.warning("Could not process packet: %s", e)
 
@@ -888,7 +1055,7 @@ async def read_gatt(target, client_cls=None, progress=None):
 
 
 async def run(scanner_cls=None, client_cls=None, rounds=None):
-    s = State(time.time())
+    s = State(time.monotonic())
     alerts = build_alerts()
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()
@@ -897,9 +1064,16 @@ async def run(scanner_cls=None, client_cls=None, rounds=None):
             loop.add_signal_handler(sig, stop.set)
         except (NotImplementedError, RuntimeError):
             pass
-    log.info("Start: device %s, GATT %s, notify %s, quiet hours %s",
-             MAC or "first one heard", GATT_MODE, "on" if NOTIFY_CMD else "off (log only)",
-             QUIET_HOURS or "none")
+    log.info("Start %s: device %s, GATT %s, notify %s, quiet hours %s",
+             __version__, MAC or "first one heard", GATT_MODE,
+             "on" if NOTIFY_CMD else "off (log only)", QUIET_HOURS or "none")
+    if QUIET_HOURS and not quiet_hours_valid(QUIET_HOURS):
+        log.warning("ATMOTUBE_QUIET_HOURS=%r is not a span like 22-7 - no quiet hours", QUIET_HOURS)
+    needed = round_seconds()
+    if 0 < HARD_DEADLINE < needed:
+        log.warning("ATMOTUBE_HARD_DEADLINE_SECONDS=%g is shorter than a slow but healthy round "
+                    "(%g s) - it would end the exporter for nothing. Using %g.",
+                    HARD_DEADLINE, needed, needed)
     if not MAC:
         log.warning("ATMOTUBE_MAC is not set - listening to the first Atmotube heard, which "
                     "could be a neighbour's. Run --diagnose and pin your device's address.")
@@ -912,22 +1086,36 @@ async def run(scanner_cls=None, client_cls=None, rounds=None):
             if not s.bluetooth_up:
                 log.info("Bluetooth scanner running")
             s.bluetooth_up, s.bt_error = True, None
+            s.in_progress_streak = 0
         except Exception as e:
             text = bt_error_text(e)
             if text != s.bt_error:
                 log.error("Bluetooth not usable - retrying every minute. %s", text)
             s.bluetooth_up, s.bt_error = False, text
+            reason = scan_failure_reason(e)
+            s.scan_failures[reason] += 1
+            s.in_progress_streak = s.in_progress_streak + 1 if reason == "in_progress" else 0
+            if INPROGRESS_EXIT_AFTER and s.in_progress_streak >= INPROGRESS_EXIT_AFTER:
+                # Retrying cannot help: BlueZ keeps the discovery an aborted scan
+                # of THIS process left open, and closes it only when the
+                # process's D-Bus connection goes. 30.11.2026: 5.5 h without values.
+                log.error("BlueZ answered 'InProgress' %d times in a row: a discovery this "
+                          "process started is still open. Exiting so that systemd restarts "
+                          "the exporter - that closes it.", s.in_progress_streak)
+                write_metrics(metrics_text(s, time.monotonic(), alerts,
+                                           time.time() - time.monotonic()))
+                _EXIT(1)
             await _wait(stop, max(60 - PAUSE, 0))
 
-        now = time.time()
+        now = time.monotonic()
         if not stop.is_set() and gatt_due(s, now):
             s.last_gatt = now
             started = time.monotonic()
             error, progress = None, {}
             try:
-                raw = await _bounded(read_gatt(s.device or s.address, client_cls, progress), 45,
-                                     "GATT read")
-                ok = apply_gatt(s, raw, time.time())
+                raw = await _bounded(read_gatt(s.device or s.address, client_cls, progress),
+                                     GATT_BOUND, "GATT read")
+                ok = apply_gatt(s, raw, time.monotonic())
             except Exception as e:
                 error, ok = e, False
                 # The values were read - only saying goodbye failed. On the
@@ -936,7 +1124,7 @@ async def run(scanner_cls=None, client_cls=None, rounds=None):
                 # disconnecting, and half of all GATT reads threw away values
                 # that had already arrived. Keep them.
                 if progress.get("stage") == "disconnecting" and progress.get("raw"):
-                    ok = apply_gatt(s, progress["raw"], time.time())
+                    ok = apply_gatt(s, progress["raw"], time.monotonic())
                     if ok:
                         error = None
                         log.info("GATT read OK - values kept, but disconnecting failed: %s: %s",
@@ -958,9 +1146,16 @@ async def run(scanner_cls=None, client_cls=None, rounds=None):
                              reason, progress.get("stage", "starting"), took,
                              type(error).__name__, error)
 
-        now = time.time()
-        process_alerts(s, alerts, now)
-        write_metrics(metrics_text(s, now, alerts))
+        now = time.monotonic()
+        if (not s.voc_gatt_warned and "voc_ppb" in s.values
+                and s.values["voc_ppb"][2] == "gatt"):
+            s.voc_gatt_warned = True
+            log.warning("VOC now comes from GATT. That format is not yet validated by a "
+                        "capture (atmotube_voc_gatt_unvalidated 1) - --diagnose compares it "
+                        "with the advertised VOC.")
+        # Quiet hours go by the wall clock, intervals by the monotonic one.
+        process_alerts(s, alerts, now, hour=time.localtime().tm_hour)
+        write_metrics(metrics_text(s, now, alerts, time.time() - time.monotonic()))
         _arm_deadline()                 # the round got through: restart the clock
         n += 1
         if rounds and n >= rounds:

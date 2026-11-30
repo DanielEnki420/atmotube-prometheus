@@ -54,7 +54,10 @@ which case you're in.
 - **Alerts with hysteresis.** Alert from HIGH after a minimum duration, clear
   only below OK — a value hovering around the threshold doesn't flap. An unknown
   value never clears an alert: without a reading, nobody knows the air got
-  better. Quiet hours postpone, they don't drop.
+  better. Quiet hours postpone, they don't drop. The duration is measured
+  between readings, so one single reading can't fire an alert on its own
+  (0.1.6). Threshold, alert state and delivery are kept apart: a notify
+  command that fails doesn't change the alert state.
 - **No Bluetooth, no crash.** `atmotube_bluetooth_up` goes to 0 and it retries
   every minute. A service stuck in a restart loop can look "active" in
   `systemctl` between crashes; this one keeps writing its heartbeat.
@@ -73,6 +76,9 @@ Example file content, shortened (`# HELP`/`# TYPE` lines and some samples omitte
 
 ```
 atmotube_last_run_timestamp_seconds 1790380030
+atmotube_start_time_seconds 1790370000
+atmotube_max_age_seconds{kind="base"} 600
+atmotube_max_age_seconds{kind="pm"} 1800
 atmotube_bluetooth_up 1
 atmotube_device_seen 1
 atmotube_last_reading_timestamp_seconds 1790380026
@@ -81,6 +87,7 @@ atmotube_temperature_celsius 22
 atmotube_humidity_percent 47
 atmotube_pressure_hpa 968.1
 atmotube_voc_ppb 212
+atmotube_voc_gatt_unvalidated 0
 atmotube_battery_percent 90
 atmotube_charging 0
 atmotube_pm_sensor_active 1
@@ -101,14 +108,22 @@ atmotube_gatt_errors_total{reason="device_not_found"} 0
 atmotube_gatt_errors_total{reason="bluez"} 0
 atmotube_gatt_errors_total{reason="no_data"} 0
 atmotube_gatt_errors_total{reason="other"} 0
+atmotube_scan_failures_total{reason="in_progress"} 0
+atmotube_threshold_exceeded{kind="pm25"} 0
 atmotube_alert_active{kind="pm25"} 0
+atmotube_alert_announced{kind="pm25"} 0
+atmotube_alert_notification_pending{kind="pm25"} 0
+atmotube_notifications_total{kind="pm25",result="ok"} 0
+atmotube_notifications_total{kind="pm25",result="error"} 0
 atmotube_alert_threshold{kind="pm25",level="high"} 25
 atmotube_alert_threshold{kind="pm25",level="ok"} 15
 atmotube_info{firmware="74051E",source="advertisement"} 1
 ```
 
 `atmotube_air_quality_score` is 0–100 the way the Atmotube app computes it: the
-worst sub-score of VOC, PM1, PM2.5 and PM10. The thresholds are exported too, so
+worst sub-score of VOC, PM1, PM2.5 and PM10. It's left out while the VOC sensor
+is still warming up (`atmotube_voc_ready 0`), because a score built from those
+readings would be just as unreliable as they are (0.1.6). The thresholds are exported too, so
 a dashboard can colour by them instead of keeping a copy that drifts the day you
 change one.
 
@@ -144,7 +159,31 @@ author's Pi failed and successful reads took the same time (5.0 s vs 5.2 s
 over 55 reads), which is what this looks like: until v0.1.3 about half of all
 GATT reads threw away values that had already arrived.
 
-All reasons are exported from the start, at 0, and they always add up to
+### Alert state and delivery (0.1.6)
+
+| Metric | Meaning |
+|---|---|
+| `atmotube_threshold_exceeded{kind}` | the latest reading is at or beyond HIGH right now, no minimum duration. Missing while the value is unknown |
+| `atmotube_alert_active{kind}` | the alert state: HIGH held for the minimum duration, until OK held for its own. **Independent of delivery** |
+| `atmotube_alert_announced{kind}` | the state the notify command last announced successfully |
+| `atmotube_alert_notification_pending{kind}` | 1 while a change has not been announced yet (quiet hours, or retrying) |
+| `atmotube_notifications_total{kind,result}` | runs of the notify command, `ok` / `error`; a failure is retried every 10 minutes |
+
+Until 0.1.5 `atmotube_alert_active` only changed once the message got through:
+with Telegram down, the dashboard said "no alert" while the air was bad. Now it
+shows the state, and `announced` and `pending` show whether anyone was told. Only
+the latest state is sent, nothing is queued: an alert that came and went during
+the night produces no message in the morning. After a restart nothing counts as
+announced, so an alert that still applies is sent again.
+
+`atmotube_start_time_seconds` and `atmotube_max_age_seconds{kind}` are there for
+the rules: `AtmotubeNoPMReadings` counts from the start if no PM reading has
+arrived yet, and it takes its limit from `ATMOTUBE_MAX_AGE_PM`.
+`atmotube_voc_gatt_unvalidated` is 1 while the VOC value comes from GATT (see
+Limitations). `atmotube_scan_failures_total{reason}` counts failed scans:
+`timeout`, `in_progress`, `other`.
+
+All GATT error reasons are exported from the start, at 0, and they always add up to
 `atmotube_gatt_reads_total{result="error"}`. That counter keeps its labels, so
 anything that reads it by `result` keeps working.
 
@@ -204,8 +243,20 @@ journalctl -u atmotube -f
 Pin the address. Without `ATMOTUBE_MAC` the exporter takes the first Atmotube
 it hears — possibly your neighbour's — and says so in the log.
 
-Then add `prometheus/atmotube-rules.yml` to your Prometheus `rule_files` and
-pick a dashboard:
+Then add `prometheus/atmotube-rules.yml` to your Prometheus `rule_files`. The
+rules watch the measuring chain, not the air:
+
+| Rule | Fires when |
+|---|---|
+| `AtmotubeExporterStalled` | the heartbeat is older than 5 min |
+| `AtmotubeNoReadings` | no base reading (VOC/temperature/humidity) for 30 min |
+| `AtmotubeNoPMReadings` | no PM reading for longer than `ATMOTUBE_MAX_AGE_PM`, even while base readings arrive (0.1.6) |
+| `AtmotubeMetricsMissing` | the atmotube series are gone from Prometheus: file deleted, refused, node_exporter not scraped (0.1.6) |
+| `AtmotubeScrapeTargetDown` | `up == 0` for the target that carried the atmotube metrics (0.1.6) |
+| `AtmotubeBluetoothDown` | scans have failed for 10 min (0.1.6) |
+| `AtmotubeNotificationsFailing` | the notify command failed within the last hour (0.1.6). Route it somewhere other than that command |
+
+Then pick a dashboard:
 
 - **Perses:** `percli apply -d perses/` (after `percli login`) creates the
   project `atmotube` and the dashboard in it. For file provisioning, copy both
@@ -249,8 +300,17 @@ processes are visible to every user via `ps`.
 | Battery | ≤ 15 % for 5 min (not while charging) | > 30 % for 5 min |
 
 Quiet hours default to 22–7: whatever becomes due at night is sent in the
-morning if it still applies. If sending fails, the alert state doesn't change
-and the next attempt comes ten minutes later.
+morning if it still applies. If sending fails, the next attempt comes ten
+minutes later; the alert state (`atmotube_alert_active`) changes anyway, and
+`atmotube_notifications_total{result="error"}` counts the failure (rule
+`AtmotubeNotificationsFailing`). Until 0.1.5 a failed delivery kept the state
+from changing.
+
+The minimum durations are measured between **readings**, not between rounds.
+PM may count as fresh for 30 minutes, and until 0.1.5 one single PM reading of
+40 µg/m³ that was never followed by another one fired the PM2.5 alert after
+ten minutes. Now it takes a second reading that is still high ten minutes
+later.
 
 ## Configuration
 
@@ -270,6 +330,31 @@ every one with its default. The ones you're most likely to touch:
 | `ATMOTUBE_HARD_DEADLINE_SECONDS` | `300` | If one round does not finish in this time, the exporter logs every thread's stack and exits (systemd restarts it). `0` = off |
 | `ATMOTUBE_HANG_GRACE_SECONDS` | `20` | How long a Bluetooth call that timed out may take to unwind before the exporter exits |
 | `ATMOTUBE_LISTEN_GRACE_SECONDS` | `45` | Extra time for starting/stopping the scan, on top of `ATMOTUBE_LISTEN_SECONDS` |
+| `ATMOTUBE_INPROGRESS_EXIT_AFTER` | `3` | Exit after this many BlueZ `InProgress` answers in a row (see below). `0` = off |
+
+Numbers are checked when the exporter starts (0.1.6). `nan`, `inf`, negative
+values, a humidity or battery level above 100, or a pair of thresholds that
+contradicts itself (OK above HIGH; for the battery LOW above OK) fall back to
+the default, with a warning in the log. Before, `nan` was accepted and made
+every comparison false: that alert could never fire. A hard deadline shorter
+than a slow but healthy round (about 210 s with the defaults) is raised to that.
+Internal intervals run on the monotonic clock, so an NTP correction after
+booting can't block GATT reads or stretch alert durations.
+
+### If BlueZ keeps saying InProgress (0.1.6)
+
+On 30 November 2026 a scan on the author's Pi timed out
+(`TimeoutError: Bluetooth scan timed out after 65 s`). After that every scan
+failed with `BleakDBusError: [org.bluez.Error.InProgress] Operation already in
+progress`, `bluetoothctl show` said `Discovering: yes`, and no readings came in
+for 5.5 hours, until `systemctl restart atmotube`. BlueZ allows one discovery
+per D-Bus client. The aborted scan's discovery stayed open, so the exporter
+blocked itself, and only the end of the process closes it. Since 0.1.6 the
+exporter exits after `ATMOTUBE_INPROGRESS_EXIT_AFTER` (3) of these in a row,
+about three minutes, and systemd restarts it (`Restart=on-failure`). Outside
+systemd you need another supervisor that restarts it, for example Docker's
+`--restart on-failure`. If a *different* program keeps the adapter busy, this
+turns into a restart every few minutes; the log line says so.
 
 ### If the exporter freezes (0.1.5)
 
@@ -299,6 +384,18 @@ test share the same misunderstanding. The notify tests include one that passes
 that every metric they use is one the exporter writes, and that the Perses
 layout points only at panels that exist.
 
+`tests/test_hardening.py` holds the regression tests for the 0.1.6 audit
+(`docs/audit-v0.1.6.md`); each one failed against 0.1.5.
+`tests/test_real_bleak.py` checks the stubs against the real bleak (API and
+exception texts, no radio) and runs when bleak is installed. CI does that on
+ARM64 with bleak 0.22.3 and the newest one.
+
+`tests/perses-live.sh` starts a throwaway Perses on `127.0.0.1`, loads the
+project and dashboard into it, checks that they come back unchanged and that a
+broken panel is refused, then removes it. Never point `PERSES_URL` at a Perses
+you use. `python3 tests/sample_metrics.py | promtool check metrics` lints the
+exporter's output.
+
 The alert rules have their own tests, run with Prometheus' `promtool`:
 
 ```bash
@@ -325,7 +422,8 @@ because a rule that never fires passes "stays quiet" just as well. CI also runs
   advertising altogether. Close the app when you don't need it.
 - **The VOC GATT format is the one field not backed by a capture.** ha-atmo
   reads it the same way but never uses it; `--diagnose` compares it with the
-  advertised VOC so you can see whether they agree.
+  advertised VOC so you can see whether they agree. While the VOC value comes
+  from GATT, `atmotube_voc_gatt_unvalidated` is 1 and the log says so once.
 - **Tested on** a Raspberry Pi 5, Raspberry Pi OS (Debian trixie), BlueZ 5.82,
   bleak 0.22, with node_exporter in Docker. Other setups should work; reports
   welcome.
