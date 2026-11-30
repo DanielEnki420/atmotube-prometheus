@@ -696,6 +696,44 @@
             }
           ]
         }
+      },
+      "notifications": {
+        "kind": "Panel",
+        "spec": {
+          "display": {
+            "name": "Alert notifications per hour",
+            "description": "Runs of ATMOTUBE_NOTIFY_CMD per hour. error: the command failed (Telegram down, no network) and is retried every 10 minutes. The alert state does not depend on it - see Alerts."
+          },
+          "plugin": {
+            "kind": "TimeSeriesChart",
+            "spec": {
+              "legend": {
+                "position": "bottom"
+              },
+              "yAxis": {
+                "format": {
+                  "unit": "decimal",
+                  "decimalPlaces": 0
+                },
+                "min": 0
+              }
+            }
+          },
+          "queries": [
+            {
+              "kind": "TimeSeriesQuery",
+              "spec": {
+                "plugin": {
+                  "kind": "PrometheusTimeSeriesQuery",
+                  "spec": {
+                    "query": "sum by (result) (increase(atmotube_notifications_total[1h]))",
+                    "seriesNameFormat": "{{result}}"
+                  }
+                }
+              }
+            }
+          ]
+        }
       }
     },
     "layouts": [
@@ -867,6 +905,15 @@
               "height": 7,
               "content": {
                 "$ref": "#/spec/panels/gattErrors"
+              }
+            },
+            {
+              "x": 12,
+              "y": 35,
+              "width": 12,
+              "height": 7,
+              "content": {
+                "$ref": "#/spec/panels/notifications"
               }
             }
           ]

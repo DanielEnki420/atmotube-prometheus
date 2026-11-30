@@ -71,3 +71,161 @@ tests:
       - eval_time: 37m
         alertname: AtmotubeExporterStalled
         exp_alerts: []
+
+  # ── 0.1.6 ────────────────────────────────────────────────────────────────
+  # The metrics vanish at minute 10 (file deleted, node_exporter gone). The
+  # comparison rules go silent - only AtmotubeMetricsMissing can see it:
+  # absent over 10 minutes from minute ~20, plus "for: 5m".
+  - interval: 1m
+    input_series:
+      - series: atmotube_last_run_timestamp_seconds
+        values: "0+60x10 stale"
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: AtmotubeMetricsMissing
+        exp_alerts: []
+      - eval_time: 27m
+        alertname: AtmotubeMetricsMissing
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+            exp_annotations:
+              summary: "No atmotube metrics in Prometheus for 15 minutes"
+              description: "Is node_exporter up and scraped? Does the .prom file exist (ATMOTUBE_METRICS_FILE)? node_textfile_scrape_error shows a file node_exporter refused."
+      - eval_time: 27m
+        alertname: AtmotubeExporterStalled
+        exp_alerts: []
+
+  # The target goes down at minute 10. Only the target that carried the
+  # atmotube metrics counts - another target that is down stays out.
+  - interval: 1m
+    input_series:
+      - series: 'up{job="node",instance="pi:9100"}'
+        values: "1x10 0x30"
+      - series: 'up{job="other",instance="box:9100"}'
+        values: "0x40"
+      - series: 'atmotube_last_run_timestamp_seconds{job="node",instance="pi:9100"}'
+        values: "0+60x10 stale"
+    alert_rule_test:
+      - eval_time: 8m
+        alertname: AtmotubeScrapeTargetDown
+        exp_alerts: []
+      - eval_time: 20m
+        alertname: AtmotubeScrapeTargetDown
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: node
+              instance: "pi:9100"
+            exp_annotations:
+              summary: "The scrape target with the atmotube metrics (pi:9100) is down"
+              description: "Prometheus cannot reach the node_exporter that serves atmotube.prom."
+
+  # Base readings keep arriving every minute, the last PM reading is from
+  # minute 0. With ATMOTUBE_MAX_AGE_PM=1800: older from minute 31, plus "for".
+  # The base rule must stay quiet - that is the gap 0.1.5 had.
+  - interval: 1m
+    input_series:
+      - series: atmotube_last_run_timestamp_seconds
+        values: "0+60x60"
+      - series: atmotube_start_time_seconds
+        values: "0x60"
+      - series: atmotube_last_reading_timestamp_seconds
+        values: "0+60x60"
+      - series: atmotube_last_pm_reading_timestamp_seconds
+        values: "0x60"
+      - series: 'atmotube_max_age_seconds{kind="pm"}'
+        values: "1800x60"
+      - series: 'atmotube_max_age_seconds{kind="base"}'
+        values: "600x60"
+    alert_rule_test:
+      - eval_time: 34m
+        alertname: AtmotubeNoPMReadings
+        exp_alerts: []
+      - eval_time: 37m
+        alertname: AtmotubeNoPMReadings
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+            exp_annotations:
+              summary: "No PM reading from the Atmotube for longer than ATMOTUBE_MAX_AGE_PM"
+              description: "Base readings may still arrive. Is the PM sensor switched on in the Atmotube app (and its interval shorter than ATMOTUBE_MAX_AGE_PM)? python3 atmotube.py --diagnose shows whether PM packets arrive."
+      - eval_time: 37m
+        alertname: AtmotubeNoReadings
+        exp_alerts: []
+
+  # A PM sensor with a long cycle: one reading every 40 minutes, and the user
+  # set ATMOTUBE_MAX_AGE_PM=3600 for it. That is no outage.
+  - interval: 1m
+    input_series:
+      - series: atmotube_start_time_seconds
+        values: "0x120"
+      - series: atmotube_last_pm_reading_timestamp_seconds
+        values: "0x40 2400x40 4800x40"
+      - series: 'atmotube_max_age_seconds{kind="pm"}'
+        values: "3600x120"
+    alert_rule_test:
+      - eval_time: 115m
+        alertname: AtmotubeNoPMReadings
+        exp_alerts: []
+
+  # No PM reading at all since the exporter started (no timestamp series):
+  # counted from atmotube_start_time_seconds.
+  - interval: 1m
+    input_series:
+      - series: atmotube_start_time_seconds
+        values: "0x60"
+      - series: 'atmotube_max_age_seconds{kind="pm"}'
+        values: "1800x60"
+    alert_rule_test:
+      - eval_time: 25m
+        alertname: AtmotubeNoPMReadings
+        exp_alerts: []
+      - eval_time: 37m
+        alertname: AtmotubeNoPMReadings
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+            exp_annotations:
+              summary: "No PM reading from the Atmotube for longer than ATMOTUBE_MAX_AGE_PM"
+              description: "Base readings may still arrive. Is the PM sensor switched on in the Atmotube app (and its interval shorter than ATMOTUBE_MAX_AGE_PM)? python3 atmotube.py --diagnose shows whether PM packets arrive."
+
+  # 30.11.2026: scans fail from minute 5 on (InProgress), the heartbeat keeps
+  # moving. A short dip of two minutes stays quiet.
+  - interval: 1m
+    input_series:
+      - series: atmotube_bluetooth_up
+        values: "1x5 0x2 1x3 0x40"
+    alert_rule_test:
+      - eval_time: 9m
+        alertname: AtmotubeBluetoothDown
+        exp_alerts: []
+      - eval_time: 25m
+        alertname: AtmotubeBluetoothDown
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+            exp_annotations:
+              summary: "atmotube exporter cannot scan for 10 minutes"
+              description: "journalctl -u atmotube -n 30; bluetoothctl show. atmotube_scan_failures_total{reason} says why."
+
+  # Delivery fails from minute 10, one attempt every 10 minutes. Successful
+  # deliveries alone never fire.
+  - interval: 1m
+    input_series:
+      - series: 'atmotube_notifications_total{kind="pm25",result="error"}'
+        values: "0x10 1x10 2x10 3x10 4x20"
+      - series: 'atmotube_notifications_total{kind="pm25",result="ok"}'
+        values: "0+1x60"
+    alert_rule_test:
+      - eval_time: 9m
+        alertname: AtmotubeNotificationsFailing
+        exp_alerts: []
+      - eval_time: 30m
+        alertname: AtmotubeNotificationsFailing
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+            exp_annotations:
+              summary: "atmotube alert notifications are failing"
+              description: "The notify command exited non-zero or timed out. Run it by hand with a test title and text; journalctl -u atmotube shows 'not delivered'."

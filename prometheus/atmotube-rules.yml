@@ -31,3 +31,69 @@ groups:
         annotations:
           summary: "No readings from the Atmotube for 30 minutes"
           description: "atmotube_bluetooth_up and atmotube_device_seen show where it breaks. More detail: python3 atmotube.py --diagnose"
+
+      # ── 0.1.6 ──────────────────────────────────────────────────────────────
+      - alert: AtmotubeMetricsMissing
+        # Every rule above compares a value - and a comparison with a series
+        # that is not there is simply empty, so it never fires. The series
+        # vanish when node_exporter stops, the .prom file is deleted, or
+        # node_exporter rejects it (node_textfile_scrape_error 1).
+        expr: absent_over_time(atmotube_last_run_timestamp_seconds[10m])
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "No atmotube metrics in Prometheus for 15 minutes"
+          description: "Is node_exporter up and scraped? Does the .prom file exist (ATMOTUBE_METRICS_FILE)? node_textfile_scrape_error shows a file node_exporter refused."
+
+      - alert: AtmotubeScrapeTargetDown
+        # The target that carried the atmotube metrics in the last hour is down.
+        # Bound to that target by its job and instance labels - no job name
+        # needs to be configured here.
+        expr: up == 0 and on(job, instance) last_over_time(atmotube_last_run_timestamp_seconds[1h])
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "The scrape target with the atmotube metrics ({{ $labels.instance }}) is down"
+          description: "Prometheus cannot reach the node_exporter that serves atmotube.prom."
+
+      - alert: AtmotubeNoPMReadings
+        # PM on its own. Base readings can keep arriving while PM stays away
+        # (PM sensor off or broken, scan responses swallowed by BlueZ). The PM
+        # sensor may measure only every few minutes - the limit is the exporter's
+        # own ATMOTUBE_MAX_AGE_PM (atmotube_max_age_seconds{kind="pm"}), after
+        # which the exporter leaves PM out of the file anyway. Counted from the
+        # exporter start when no PM reading has arrived at all.
+        expr: >
+          time() - (atmotube_last_pm_reading_timestamp_seconds or atmotube_start_time_seconds)
+          > on(job, instance) atmotube_max_age_seconds{kind="pm"}
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "No PM reading from the Atmotube for longer than ATMOTUBE_MAX_AGE_PM"
+          description: "Base readings may still arrive. Is the PM sensor switched on in the Atmotube app (and its interval shorter than ATMOTUBE_MAX_AGE_PM)? python3 atmotube.py --diagnose shows whether PM packets arrive."
+
+      - alert: AtmotubeBluetoothDown
+        # The exporter runs, but its scans fail. It retries every minute; if
+        # BlueZ keeps answering InProgress it restarts itself (0.1.6).
+        expr: atmotube_bluetooth_up == 0
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "atmotube exporter cannot scan for 10 minutes"
+          description: "journalctl -u atmotube -n 30; bluetoothctl show. atmotube_scan_failures_total{reason} says why."
+
+      - alert: AtmotubeNotificationsFailing
+        # ATMOTUBE_NOTIFY_CMD fails (Telegram down, token revoked, no network).
+        # The alert state itself is unaffected - see atmotube_alert_active - but
+        # nobody is being told. Route this somewhere other than that command.
+        expr: sum by (job, instance) (increase(atmotube_notifications_total{result="error"}[1h])) > 0
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "atmotube alert notifications are failing"
+          description: "The notify command exited non-zero or timed out. Run it by hand with a test title and text; journalctl -u atmotube shows 'not delivered'."
